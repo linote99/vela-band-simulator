@@ -1,0 +1,9 @@
+# 构建产物
+build/
+*.apk
+*.idsig
+# 签名密钥，绝不提交
+*.keystore
+*.jks
+# release/ 下的 APK 发 GitHub Release，不进仓库
+release/

@@ -1,0 +1,566 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=__MODEL_W__, user-scalable=no">
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; touch-action: pan-y; }
+  html, body { margin:0; padding:0; background:#000; color:#fff;
+    font-family: sans-serif; overflow:hidden; overscroll-behavior:none; }
+  #root { width:__MODEL_W__px; height:__MODEL_H__px; overflow-y:auto; overflow-x:hidden;
+    background:#000; position:relative; scrollbar-width:none;
+    overscroll-behavior:none; contain:paint; -webkit-overflow-scrolling:touch; }
+  #root::-webkit-scrollbar { display:none; }
+  .v-div { display:flex; flex-direction:column; flex-shrink:0; }
+  .v-text { display:block; flex-shrink:0; white-space:pre-wrap; word-break:break-word; }
+  .v-span { display:inline; }
+  .v-image { display:block; flex-shrink:0; }
+  .v-scroll { display:flex; flex-direction:column; overflow-y:auto; scrollbar-width:none; -webkit-overflow-scrolling:touch; overscroll-behavior:contain; }
+  .v-scroll::-webkit-scrollbar { display:none; }
+  .v-input { flex-shrink:0; font-family:sans-serif; }
+  .v-progress { display:block; flex-shrink:0; background:rgba(255,255,255,.18); overflow:hidden; }
+  .v-progress > i { display:block; height:100%; background:#0079ff; }
+  #toast { position:fixed; left:50%; bottom:36px; transform:translateX(-50%);
+    background:rgba(30,41,59,.95); color:#fff; padding:8px 16px; border-radius:18px;
+    font-size:14px; display:none; z-index:99; max-width:90%; text-align:center; }
+  #err { color:#fca5a5; font-size:14px; padding:16px; white-space:pre-wrap; }
+</style>
+<style id="pagestyle"></style>
+</head>
+<body>
+<div id="root"></div>
+<div id="toast"></div>
+<script>
+"use strict";
+var CFG = __SIM_CONFIG__;
+var SCALE = CFG.modelW / (CFG.designWidth || CFG.modelW);
+var rootEl = document.getElementById('root');
+if (CFG.round) rootEl.style.borderRadius = '50%';
+function log(m){ try{ if(window.AndroidSim) AndroidSim.log(String(m)); }catch(e){} console.log(m); }
+function toast(msg){
+  var t=document.getElementById('toast'); t.textContent=msg; t.style.display='block';
+  clearTimeout(t._h); t._h=setTimeout(function(){t.style.display='none';},2200);
+}
+function showError(e){
+  var msg = (e && e.stack) ? e.stack : String(e);
+  log('运行时错误: '+msg);
+  var d=document.createElement('div'); d.id='err';
+  d.textContent='快应用运行出错\n'+msg+'\n\n点下方「返回」回主页';
+  rootEl.replaceChildren(d);
+}
+window.addEventListener('error', function(ev){ if(!window.__simMounted) showError(ev.error||ev.message); });
+
+/* ---------- style conversion ---------- */
+function scalePx(v){
+  if (typeof v === 'number') return (v*SCALE)+'px';
+  if (typeof v !== 'string') return v;
+  return v.replace(/(-?\d+(?:\.\d+)?)px/g, function(_,n){ return (parseFloat(n)*SCALE)+'px'; });
+}
+var DIM = {width:1,height:1,minWidth:1,minHeight:1,maxWidth:1,maxHeight:1,fontSize:1,lineHeight:1,
+  letterSpacing:1,borderRadius:1,borderWidth:1,borderTopWidth:1,borderRightWidth:1,
+  borderBottomWidth:1,borderLeftWidth:1,top:1,left:1,right:1,bottom:1,flexBasis:1};
+function isDim(k){ return DIM[k] || /^(margin|padding)/.test(k); }
+function kebab(k){ return k.replace(/[A-Z]/g,function(c){return '-'+c.toLowerCase();}); }
+function styleToCss(style){
+  var out=[];
+  for (var k in style){
+    var v = style[k];
+    if (v===undefined||v===null) continue;
+    if (k==='lines'){ out.push('display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:'+v+';overflow:hidden'); continue; }
+    if (k==='textOverflow'){ if(v==='ellipsis') out.push('text-overflow:ellipsis;overflow:hidden;white-space:nowrap'); continue; }
+    if (k==='objectFit'){ out.push('object-fit:'+v); continue; }
+    var val = (typeof v==='number' && isDim(k)) ? scalePx(v) : scalePx(String(v));
+    out.push(kebab(k)+':'+val);
+  }
+  return out.join(';');
+}
+function applyStyleObj(el, style){
+  if (!style) return;
+  if (typeof style==='string') style = window.$translateStyle$(style);
+  el.style.cssText += ';' + styleToCss(style);
+}
+window.$translateStyle$ = function(e){
+  if (typeof e !== 'string') return e;
+  var o={};
+  e.split(';').forEach(function(p){
+    var i=p.indexOf(':'); if(i<0) return;
+    var k=p.slice(0,i).trim().replace(/-([a-z])/g,function(_,c){return c.toUpperCase();});
+    o[k]=p.slice(i+1).trim();
+  });
+  return o;
+};
+function buildPageCss(styleArr){
+  var css='';
+  (styleArr||[]).forEach(function(entry){
+    if (!Array.isArray(entry) || entry.length<2) return;
+    var sels = entry[0], style = entry[1];
+    if (!Array.isArray(sels) || !style || typeof style!=='object') return;
+    var sel = sels.map(function(s){
+      if (Array.isArray(s)) return '.'+s[1];
+      return '.'+s;
+    }).join('');
+    if (sel) css += sel+'{'+styleToCss(style)+'}\n';
+  });
+  return css;
+}
+
+/* ---------- element creation (aiot) ---------- */
+function evalOpt(v){ return (typeof v==='function') ? v() : v; }
+function rewriteSrc(src){
+  if (!src) return '';
+  src = String(src);
+  if (/^(https?:|data:|blob:)/.test(src)) return src;
+  return 'app/' + src.replace(/^\//,'');
+}
+function makeEvent(type, domEv, el){
+  var t = (domEv && (domEv.changedTouches||domEv.touches)) ? (domEv.changedTouches||domEv.touches)[0] : null;
+  var cx = t ? t.clientX : (domEv ? domEv.clientX : 0);
+  var cy = t ? t.clientY : (domEv ? domEv.clientY : 0);
+  // convert to design coordinates
+  var ratio = CFG.modelW / Math.max(1, rootEl.getBoundingClientRect().width);
+  cx = cx*ratio/SCALE; cy = cy*ratio/SCALE;
+  var touch = {clientX:cx, clientY:cy, pageX:cx, pageY:cy, identifier:0};
+  return { type:type, clientX:cx, clientY:cy,
+    touches:[touch], changedTouches:[touch],
+    target:{ value: el && el.value!==undefined ? el.value : '', checked: !!(el&&el.checked), id: el?el.id:'' },
+    value: el && el.value!==undefined ? el.value : undefined,
+    preventDefault:function(){ if(domEv) domEv.preventDefault(); },
+    stopPropagation:function(){ if(domEv) domEv.stopPropagation(); } };
+}
+var currentVm = null;
+function scheduleRender(){ if (currentVm && currentVm.__mounted) currentVm.__schedule(); }
+
+function attachEvents(el, events){
+  if (!events) return;
+  var startX=null, startY=null;
+  Object.keys(events).forEach(function(name){
+    var fn = events[name];
+    if (typeof fn!=='function') return;
+    function handler(domEv){
+      try {
+        var ev = makeEvent(name, domEv, el);
+        if (name==='swipe'){
+          var dx=ev.clientX-(startX||0), dy=ev.clientY-(startY||0);
+          if (Math.max(Math.abs(dx),Math.abs(dy))<20) return;
+          ev.direction = Math.abs(dx)>Math.abs(dy) ? (dx>0?'right':'left') : (dy>0?'down':'up');
+        }
+        var r = fn(ev);
+        if (r && r.then) r.then(scheduleRender, scheduleRender);
+      } catch(e){ showError(e); }
+      scheduleRender();
+    }
+    if (name==='swipe'){
+      el.addEventListener('touchstart', function(e){ var ev=makeEvent('touchstart',e,el); startX=ev.clientX; startY=ev.clientY; }, {passive:true});
+      el.addEventListener('touchend', handler);
+    } else if (name==='longpress'){
+      var timer=null;
+      el.addEventListener('touchstart', function(e){ timer=setTimeout(function(){handler(e);},550); }, {passive:true});
+      ['touchend','touchmove','touchcancel'].forEach(function(t){ el.addEventListener(t,function(){clearTimeout(timer);},{passive:true}); });
+    } else if (name==='change' || name==='input'){
+      el.addEventListener('change', handler);
+      el.addEventListener('input', handler);
+    } else if (name==='touchmove' || name==='touchstart' || name==='touchend'){
+      // Never preventDefault touchmove: page roots bind ontouchmove for
+      // edge-swipe tracking, and cancelling it kills native vertical
+      // scrolling of the simulated screen entirely.
+      el.addEventListener(name, handler, {passive:true});
+    } else {
+      el.addEventListener(name, handler);
+    }
+  });
+}
+
+function createElement(tag, data, children){
+  var opts = (data && data.__opts__) || {};
+  var el;
+  if (tag==='text'){ el=document.createElement('div'); el.className='v-text'; }
+  else if (tag==='span'){ el=document.createElement('span'); el.className='v-span'; }
+  else if (tag==='image'){ el=document.createElement('img'); el.className='v-image'; }
+  else if (tag==='input'){ el=document.createElement('input'); el.className='v-input'; }
+  else if (tag==='progress'){
+    el=document.createElement('div'); el.className='v-progress';
+    var bar=document.createElement('i'); el.appendChild(bar);
+    var pct=evalOpt(opts.percent); bar.style.width=(pct||0)+'%';
+    if (opts.color) bar.style.background=evalOpt(opts.color);
+  }
+  else if (tag==='scroll' || tag==='list'){ el=document.createElement('div'); el.className='v-scroll'; }
+  else { el=document.createElement('div'); el.className='v-div'; el.setAttribute('data-tag',tag); }
+
+  var cls = evalOpt(opts.classList);
+  if (cls){
+    if (typeof cls==='string') cls=cls.split(/\s+/).filter(Boolean);
+    if (Array.isArray(cls) && cls.length) el.className += ' ' + cls.join(' ');
+  }
+  if (opts.id) el.id = evalOpt(opts.id);
+  applyStyleObj(el, evalOpt(opts.style));
+  // scalar attrs
+  ['width','height','top','left','right','bottom'].forEach(function(k){
+    if (opts[k]!==undefined) el.style[k]=scalePx(evalOpt(opts[k]));
+  });
+  if (opts.scrollX!==undefined && evalOpt(opts.scrollX)) { el.style.overflowX='auto'; el.style.overflowY='hidden'; }
+  if (opts.scrollY!==undefined && !evalOpt(opts.scrollY)) el.style.overflowY='hidden';
+
+  var shown = opts.shown!==undefined ? evalOpt(opts.shown) : (opts.show!==undefined ? evalOpt(opts.show) : true);
+  if (shown===false) el.style.display='none';
+
+  if (tag==='image'){
+    el.src = rewriteSrc(evalOpt(opts.src));
+    el.onerror=function(){ el.style.visibility='hidden'; };
+  }
+  if (tag==='input'){
+    var type = evalOpt(opts.type) || 'text';
+    el.type = (type==='button'||type==='text'||type==='password'||type==='number'||
+               type==='checkbox'||type==='radio'||type==='email'||type==='tel') ? type : 'text';
+    if (opts.placeholder!==undefined) el.placeholder=evalOpt(opts.placeholder);
+    if (opts.maxlength!==undefined) el.maxLength=parseInt(evalOpt(opts.maxlength))||-1;
+    if (opts.checked!==undefined) el.checked=!!evalOpt(opts.checked);
+    if (opts.disabled!==undefined) el.disabled=!!evalOpt(opts.disabled);
+    if (opts.value!==undefined) el.value=evalOpt(opts.value);
+  } else if (opts.value!==undefined && tag!=='progress'){
+    var v=evalOpt(opts.value);
+    el.textContent = (v===undefined||v===null) ? '' : String(v);
+  }
+  appendChildren(el, children);
+  attachEvents(el, opts.events);
+  return el;
+}
+function appendChildren(el, children){
+  if (!children) return;
+  if (!Array.isArray(children)) children=[children];
+  children.forEach(function(c){
+    if (c===null||c===undefined||c===false) return;
+    if (Array.isArray(c)){ appendChildren(el,c); return; }
+    if (typeof c==='string' || typeof c==='number'){ el.appendChild(document.createTextNode(String(c))); return; }
+    el.appendChild(c);
+  });
+}
+window.aiot = {
+  __ce__: createElement,
+  __ci__: function(data, fn){
+    var opts=(data&&data.__opts__)||{};
+    var shown = opts.shown!==undefined ? evalOpt(opts.shown) : true;
+    if (!shown) return [];
+    return fn();
+  },
+  __cf__: function(data, fn){
+    var opts=(data&&data.__opts__)||{};
+    var exp = evalOpt(opts.exp) || [];
+    var out=[];
+    if (Array.isArray(exp)){
+      exp.forEach(function(item, idx){ out.push(fn(idx, item)); });
+    } else if (typeof exp==='object'){
+      Object.keys(exp).forEach(function(k){ out.push(fn(k, exp[k])); });
+    }
+    return out;
+  },
+  __cc__: function(name, data, children){
+    var el=document.createElement('div'); el.className='v-div';
+    el.setAttribute('data-component', name);
+    var opts=(data&&data.__opts__)||{};
+    var cls=evalOpt(opts.classList);
+    if (cls) el.className += ' '+(Array.isArray(cls)?cls.join(' '):cls);
+    applyStyleObj(el, evalOpt(opts.style));
+    if (name==='input-method'){
+      var inp=document.createElement('input'); inp.className='v-input'; inp.type='text';
+      if (opts.maxlength!==undefined) inp.maxLength=parseInt(evalOpt(opts.maxlength))||-1;
+      inp.placeholder='输入';
+      attachEvents(inp, opts.events);
+      el.appendChild(inp);
+    }
+    appendChildren(el, children);
+    return el;
+  }
+};
+
+/* ---------- system modules ---------- */
+function cbOk(opts, data){ if(!opts) return; try{ opts.success&&opts.success(data||{}); }catch(e){showError(e);} try{opts.complete&&opts.complete(data||{});}catch(e){} scheduleRender(); }
+function cbFail(opts, msg, code){ if(!opts) return; try{ opts.fail&&opts.fail(msg||'fail', code||1000); }catch(e){} try{opts.complete&&opts.complete();}catch(e){} scheduleRender(); }
+function lsKey(k){ return 'velasim:'+CFG.pkg+':'+k; }
+var interconnectHandlers = [];
+var systemModules = {
+  'system.router': {
+    push:function(o){ routerPush(o&&o.uri, o&&o.params); },
+    replace:function(o){ routerReplace(o&&o.uri, o&&o.params); },
+    back:function(){ routerBack(); },
+    clear:function(){ pageStack.length=1; },
+    getState:function(){ return {name:currentUri, path:currentUri, index:pageStack.length-1}; }
+  },
+  'system.app': {
+    terminate:function(){ try{ AndroidSim.exitApp(); }catch(e){ toast('退出应用'); } },
+    getInfo:function(){ return {name:CFG.name, packageName:CFG.pkg, versionName:CFG.versionName||'',
+      versionCode:CFG.versionCode||0, icon:CFG.icon||'', source:{type:'simulator'}}; }
+  },
+  'system.storage': {
+    get:function(o){ var v=localStorage.getItem(lsKey(o.key));
+      if (v===null){ if(o.fail) cbFail(o,'not found',202); else cbOk(o,{data:''}); }
+      else cbOk(o,{data:v}); },
+    set:function(o){ localStorage.setItem(lsKey(o.key), String(o.value)); cbOk(o,{}); },
+    delete:function(o){ localStorage.removeItem(lsKey(o.key)); cbOk(o,{}); },
+    clear:function(o){ Object.keys(localStorage).forEach(function(k){ if(k.indexOf(lsKey(''))===0) localStorage.removeItem(k); }); cbOk(o,{}); },
+    length:function(o){ cbOk(o,{length:0}); }
+  },
+  'system.vibrator': {
+    vibrate:function(o){ var ms = o&&o.mode==='long'?300:60;
+      try{ AndroidSim.vibrate(ms); }catch(e){ if(navigator.vibrate) navigator.vibrate(ms); } }
+  },
+  'system.device': {
+    getInfo:function(o){ cbOk(o,{brand:'Xiaomi',manufacturer:'Xiaomi',model:CFG.modelName,
+      product:CFG.modelName,osType:'vela',osVersionName:'sim',platformVersionName:'sim',
+      language:'zh',region:'CN',screenWidth:CFG.modelW,screenHeight:CFG.modelH,
+      screenDensity:1,screenShape:CFG.round?'circle':'rect',deviceType:'watch',apiLevel:2}); },
+    getDeviceId:function(o){ cbOk(o,{deviceId:'sim-'+CFG.pkg}); },
+    getSerial:function(o){ cbOk(o,{serial:'SIMULATOR'}); },
+    getUserId:function(o){ cbOk(o,{userId:'sim-user'}); }
+  },
+  'system.prompt': {
+    showToast:function(o){ toast(o&&o.message||''); },
+    showDialog:function(o){ toast((o&&o.title||'')+' '+(o&&o.message||'')); cbOk(o,{index:0}); },
+    showContextMenu:function(o){ cbOk(o,{index:0}); }
+  },
+  'system.file': {
+    readText:function(o){ var v=localStorage.getItem(lsKey('file:'+o.uri));
+      if(v===null) cbFail(o,'no file',301); else cbOk(o,{text:v}); },
+    writeText:function(o){ localStorage.setItem(lsKey('file:'+o.uri), String(o.text||''));
+      if(o.append){} cbOk(o,{}); },
+    delete:function(o){ localStorage.removeItem(lsKey('file:'+o.uri)); cbOk(o,{}); },
+    access:function(o){ if(localStorage.getItem(lsKey('file:'+o.uri))!==null) cbOk(o,{}); else cbFail(o,'no',301); },
+    get:function(o){ cbFail(o,'no file',301); },
+    list:function(o){ cbOk(o,{files:[]}); },
+    move:function(o){ cbOk(o,{}); }, copy:function(o){ cbOk(o,{}); }, mkdir:function(o){ cbOk(o,{}); },
+    rmdir:function(o){ cbOk(o,{}); }
+  },
+  'system.interconnect': {
+    instance:function(){
+      var inst={ _onmessage:null,
+        send:function(o){ log('interconnect send (模拟器无插件连接)'); cbFail(o,'no connection',1000); },
+        getReadyState:function(o){ cbOk(o,{status:0}); },
+        close:function(o){ cbOk(o,{}); } };
+      Object.defineProperty(inst,'onmessage',{
+        get:function(){return inst._onmessage;},
+        set:function(fn){ inst._onmessage=fn; interconnectHandlers.push(fn); }});
+      return inst;
+    }
+  },
+  'system.fetch': {
+    fetch:function(o){
+      var xhr=new XMLHttpRequest();
+      xhr.open(o.method||'GET', o.url, true);
+      if(o.header) Object.keys(o.header).forEach(function(k){ try{xhr.setRequestHeader(k,o.header[k]);}catch(e){} });
+      xhr.onload=function(){ cbOk(o,{code:xhr.status,data:xhr.responseText,headers:{}}); };
+      xhr.onerror=function(){ cbFail(o,'network',1000); };
+      xhr.send(o.data||null);
+    }
+  },
+  'system.network': { getType:function(o){ cbOk(o,{type:'wifi',metered:false}); },
+    subscribe:function(){}, unsubscribe:function(){} },
+  'system.brightness': { getValue:function(o){ cbOk(o,{value:180}); },
+    setValue:function(o){ cbOk(o,{}); }, setMode:function(o){ cbOk(o,{}); },
+    getMode:function(o){ cbOk(o,{mode:1}); }, setKeepScreenOn:function(o){ cbOk(o,{}); } },
+  'system.sensor': {
+    subscribeAccelerometer:function(o){ if(o&&o.callback) setTimeout(function(){o.callback({x:0,y:0,z:9.8});scheduleRender();},300); },
+    unsubscribeAccelerometer:function(){},
+    subscribeCompass:function(o){ if(o&&o.callback) setTimeout(function(){o.callback({direction:0});},300); },
+    unsubscribeCompass:function(){}
+  },
+  'service.health': {
+    getHealthData:function(o){ cbOk(o,{heartRate:72,steps:3286,bloodOxygen:98}); },
+    subscribeHeartRate:function(o){ if(o&&o.callback) setTimeout(function(){o.callback({heartRate:72});scheduleRender();},300); },
+    unsubscribeHeartRate:function(){}
+  },
+  'system.audio': { play:function(){}, pause:function(){}, stop:function(){},
+    getPlayState:function(o){ cbOk(o,{state:'stop',currentTime:0,duration:0}); } },
+  'system.configuration': { getLocale:function(o){ cbOk(o,{language:'zh',countryOrRegion:'CN'}); },
+    setLocale:function(o){ cbOk(o,{}); }, getThemeMode:function(o){ cbOk(o,{mode:1}); } },
+  'system.package': { hasInstalled:function(o){ cbOk(o,{result:false}); },
+    install:function(o){ cbFail(o,'simulator',1000); } }
+};
+function genericModule(name){
+  return new Proxy({}, { get:function(_,prop){
+    if (prop==='__esModule') return false;
+    return function(o){ log(name+'.'+String(prop)+' (模拟桩)');
+      if (o && (o.success||o.fail)) cbOk(o,{}); return {}; };
+  }});
+}
+window.$app_require$ = function(name){
+  var key = String(name).replace(/^@app-module\//,'');
+  return systemModules[key] || genericModule(key);
+};
+
+/* ---------- page loading / VM ---------- */
+var pageStack = [];
+var currentUri = '';
+var appDef = null, appVm = null;
+
+function fetchText(url){
+  return new Promise(function(resolve, reject){
+    var xhr=new XMLHttpRequest();
+    xhr.open('GET', url + (url.indexOf('?')<0?'?':'&') + '_sim=' + Date.now(), true);
+    xhr.onload=function(){ if(xhr.status>=200&&xhr.status<300) resolve(xhr.responseText);
+      else reject(new Error('加载失败 '+url+' HTTP '+xhr.status)); };
+    xhr.onerror=function(){ reject(new Error('加载失败 '+url)); };
+    xhr.send();
+  });
+}
+function evalModule(code){
+  code = code.replace(/export\s+default/, 'window.__lastMod__ =');
+  (0,eval)(code);
+  var fn = window.__lastMod__;
+  if (typeof fn!=='function') throw new Error('模块格式不支持');
+  var holder={};
+  fn(window, window, window, holder, {});
+  if (holder.entry){
+    var exp={}; holder.entry(exp);
+    return exp.default;
+  }
+  return holder.default;
+}
+function cloneData(v){
+  if (v===null||typeof v!=='object') return v;
+  try { return JSON.parse(JSON.stringify(v)); } catch(e){ return v; }
+}
+function createVm(def, params){
+  var target={};
+  var data = def.data||{};
+  Object.keys(data).forEach(function(k){ target[k]=cloneData(data[k]); });
+  Object.keys(def).forEach(function(k){
+    if (['data','private','protected','public','template','style','_descriptor'].indexOf(k)>=0) return;
+    target[k]=def[k];
+  });
+  if (params) Object.keys(params).forEach(function(k){ target[k]=params[k]; });
+  target.$app = appVm ? {$def: appVm} : null;
+  target.$page = { uri: currentUri };
+  target.$element = function(id){ return document.getElementById(id); };
+  target.__mounted=false; target.__dirty=false;
+  var vm = new Proxy(target, {
+    set:function(t,k,v){ t[k]=v; if(t.__mounted && String(k).indexOf('__')!==0) t.__schedule(); return true; }
+  });
+  Object.keys(target).forEach(function(k){
+    if (typeof target[k]==='function') target[k]=target[k].bind(vm);
+  });
+  if (!target.$app) target.$app = {$def: vm};
+  target.__schedule=function(){
+    if (target.__dirty) return; target.__dirty=true;
+    requestAnimationFrame(function(){ target.__dirty=false; if(currentVm===vm) renderPage(vm, def); });
+  };
+  return vm;
+}
+var lastScrollAt = 0, touchMoved = false, renderPending = null;
+rootEl.addEventListener('scroll', function(){ lastScrollAt = Date.now(); }, {passive:true});
+rootEl.addEventListener('touchstart', function(){ touchMoved = false; }, {passive:true});
+rootEl.addEventListener('touchmove', function(){ touchMoved = true; lastScrollAt = Date.now(); }, {passive:true});
+rootEl.addEventListener('touchend', function(){ lastScrollAt = Date.now();
+  setTimeout(function(){ touchMoved = false; }, 180); }, {passive:true});
+rootEl.addEventListener('touchcancel', function(){ touchMoved = false; }, {passive:true});
+function renderPage(vm, def, force, resetScroll){
+  // Rebuilding the whole DOM mid-scroll leaves the old compositor tiles
+  // showing through the new tree (double/ghost text) until motion stops.
+  // Defer data-driven renders until scrolling settles; page switches force.
+  if (!force && (touchMoved || Date.now() - lastScrollAt < 140)){
+    if (!renderPending){
+      renderPending = setTimeout(function(){
+        renderPending = null;
+        if (currentVm === vm) renderPage(vm, def);
+      }, 160);
+    }
+    return;
+  }
+  try {
+    var scrollTop = resetScroll ? 0 : rootEl.scrollTop;
+    var active = document.activeElement;
+    var activeId = active && active.id, activeVal = active && active.value;
+    var activeIdx = -1;
+    if (active && (active.tagName==='INPUT'||active.tagName==='TEXTAREA')){
+      var inputs=rootEl.querySelectorAll('input,textarea');
+      for (var i=0;i<inputs.length;i++) if(inputs[i]===active) activeIdx=i;
+    }
+    var node = def.template(vm);
+    var kids = Array.isArray(node) ? node.filter(function(n){return n!==null&&n!==undefined&&n!==false;}) : [node];
+    // Single atomic swap: innerHTML='' + append painted an intermediate
+    // empty frame that the compositor blended with the previous page.
+    rootEl.replaceChildren.apply(rootEl, kids);
+    rootEl.scrollTop = scrollTop;
+    if (activeIdx>=0){
+      var ni=rootEl.querySelectorAll('input,textarea')[activeIdx];
+      if (ni){ if(activeVal!==undefined && ni.value!==activeVal) ni.value=activeVal; ni.focus(); }
+    }
+    window.__simMounted=true;
+  } catch(e){ showError(e); }
+}
+function pageFileFor(uri){
+  var clean = String(uri||'').replace(/^\//,'').replace(/\.js$/,'');
+  var comp = null;
+  if (CFG.pages && CFG.pages[clean]) comp = CFG.pages[clean].component;
+  if (!comp) comp = clean.split('/').pop();
+  // uri may already end with component name
+  if (clean.split('/').pop()===comp && CFG.pages && !CFG.pages[clean] && clean.indexOf('/')>0){
+    var parent = clean.slice(0, clean.lastIndexOf('/'));
+    if (CFG.pages && CFG.pages[parent]) return clean+'.js';
+  }
+  return clean+'/'+comp+'.js';
+}
+function loadPage(uri, params, mode){
+  if (!uri) return;
+  if (String(uri).indexOf('hap://')===0){ toast('模拟器不能打开其他应用'); return; }
+  var file = pageFileFor(uri);
+  fetchText('app/'+file).then(function(code){
+    var def = evalModule(code);
+    if (!def || !def.template) throw new Error('页面无模板: '+file);
+    document.getElementById('pagestyle').textContent = buildPageCss(def.style);
+    var prev = pageStack[pageStack.length-1];
+    if (prev){ prev.scrollTop = rootEl.scrollTop; if (prev.vm.onHide) try{ prev.vm.onHide(); }catch(e){} }
+    currentUri = String(uri).replace(/^\//,'');
+    var vm = createVm(def, params);
+    var entry = {uri:currentUri, vm:vm, def:def};
+    if (mode==='replace' && pageStack.length) pageStack[pageStack.length-1]=entry;
+    else pageStack.push(entry);
+    currentVm = vm;
+    if (vm.onInit) try{ vm.onInit(); }catch(e){ log('onInit 错误 '+e); }
+    vm.__mounted=true;
+    renderPage(vm, def, true, true);
+    if (vm.onReady) try{ vm.onReady(); }catch(e){ log('onReady 错误 '+e); }
+    if (vm.onShow) try{ vm.onShow(); }catch(e){ log('onShow 错误 '+e); }
+    scheduleRender();
+    log('已打开页面 '+currentUri);
+  }).catch(showError);
+}
+function routerPush(uri, params){ loadPage(uri, params, 'push'); }
+function routerReplace(uri, params){ loadPage(uri, params, 'replace'); }
+function routerBack(){
+  if (pageStack.length<=1) return false;
+  var cur = pageStack.pop();
+  if (cur.vm.onHide) try{cur.vm.onHide();}catch(e){}
+  if (cur.vm.onDestroy) try{cur.vm.onDestroy();}catch(e){}
+  var prev = pageStack[pageStack.length-1];
+  currentUri = prev.uri; currentVm = prev.vm;
+  document.getElementById('pagestyle').textContent = buildPageCss(prev.def.style);
+  renderPage(prev.vm, prev.def, true);
+  if (prev.scrollTop) rootEl.scrollTop = prev.scrollTop;
+  if (prev.vm.onShow) try{prev.vm.onShow();}catch(e){}
+  return true;
+}
+window.__simBack = function(){
+  var cur = pageStack[pageStack.length-1];
+  if (cur && cur.vm.onBackPress){
+    try { var r=cur.vm.onBackPress(); scheduleRender(); if (r===true) return true; } catch(e){ showError(e); return true; }
+  }
+  return routerBack();
+};
+/* wrap timers so interval-driven UIs refresh */
+var _setTimeout=window.setTimeout, _setInterval=window.setInterval;
+window.setTimeout=function(fn,ms){ var args=[].slice.call(arguments,2);
+  return _setTimeout(function(){ if(typeof fn==='function'){ fn.apply(null,args); scheduleRender(); } },ms); };
+window.setInterval=function(fn,ms){ var args=[].slice.call(arguments,2);
+  return _setInterval(function(){ if(typeof fn==='function'){ fn.apply(null,args); scheduleRender(); } },ms); };
+
+/* ---------- boot ---------- */
+fetchText('app/app.js').then(function(code){
+  appDef = evalModule(code);
+  if (appDef){
+    appVm = createVm(appDef, null);
+    if (appVm.onCreate) try{ appVm.onCreate(); }catch(e){ log('app onCreate 错误 '+e); }
+  }
+}).catch(function(e){ log('app.js 加载跳过: '+e.message); })
+.then(function(){ loadPage(CFG.entry, null, 'push'); });
+</script>
+</body>
+</html>
